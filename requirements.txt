@@ -1,5 +1,6 @@
 langgraph
 langchain-ollama
+langchain-openai
 ddgs
 streamlit
 python-dotenv

@@ -677,3 +677,87 @@ Generative AI shows substantial promise for software engineering workflows, prov
     ]
     assert mock_analyst.call_count == 1
     assert result["approved"] is True
+
+
+def test_stream_research_collects_telemetry_and_scrubs_api_key():
+
+    complete_body = """
+# 1. Executive Summary
+Generative AI boosts developer throughput on routine coding and documentation tasks [S1], while requiring strong engineering oversight and verification practices across teams.
+
+# 2. Introduction
+Engineering teams increasingly adopt generative AI coding tools in modern software development lifecycles [S1]. Evaluating productivity, developer skills, security, and ethics helps organizations establish reliable engineering standards.
+
+# 3. Research Questions
+1. How does generative AI affect software engineering productivity?
+2. What skills do developers need to utilize generative AI?
+3. How does generative AI affect software project security?
+4. What ethical risks arise in software engineering?
+
+# 4. Key Findings
+- Boilerplate coding and documentation tasks speed up significantly when assisted by generative AI tools [S1].
+- Teams still require human code review, testing discipline, and security checks before deploying generated code [S1].
+
+# 5. Detailed Analysis
+Generative AI helps automate repetitive tasks, unit test scaffolding, and documentation across software workflows [S1], freeing developers for system design and architectural planning. However, relying on unverified outputs creates long-term maintenance, compliance, and security risks, meaning developers need stronger code review, testing, and verification skills [S1].
+
+# 6. Limitations
+Only limited peer-reviewed studies are represented in this dataset, so findings do not capture every engineering domain, team structure, regulatory constraint, or long-term enterprise maintenance environment equally across industries and global regions [S1].
+
+# 7. Conclusion
+Generative AI shows substantial promise for software engineering workflows, provided teams enforce strict human code review, invest in developer verification skills, and validate all generated outputs before production deployment.
+
+# 8. Sources
+1. [S1] [Study](https://example.com/study)
+""".strip()
+
+    def fake_planner(topic, llm_client=None, usage_sink=None):
+        if usage_sink is not None:
+            usage_sink.update({"input_tokens": 100, "output_tokens": 40, "total_tokens": 140})
+        return ResearchPlan(
+            questions=["Q1", "Q2", "Q3", "Q4"],
+            search_queries=["q1", "q2", "q3", "q4"],
+        )
+
+    def fake_writer(**kwargs):
+        sink = kwargs.get("usage_sink")
+        if sink is not None:
+            sink.update({"input_tokens": 300, "output_tokens": 200, "total_tokens": 500})
+        return complete_body
+
+    fake_fast = MagicMock()
+    fake_writer_client = MagicMock()
+
+    with (
+        patch.object(graph, "_resolve_run_llms", return_value=(fake_fast, fake_writer_client)),
+        patch.object(graph, "planner_agent", side_effect=fake_planner),
+        patch.object(
+            graph,
+            "researcher_agent",
+            return_value=[
+                {
+                    "title": "Study",
+                    "url": "https://example.com/study",
+                    "content": "Generative AI boosts developer throughput and documentation.",
+                }
+            ],
+        ),
+        patch.object(graph, "analyst_agent", return_value="Synthesis [S1]."),
+        patch.object(graph, "writer_agent", side_effect=fake_writer),
+        patch.object(
+            graph,
+            "reviewer_agent",
+            return_value=ReviewResult(approved=True, score=4, feedback="Good."),
+        ),
+    ):
+        result = graph.stream_research(
+            "Generative AI",
+            llm_config={"provider": "groq", "model": "llama-3.3-70b-versatile", "api_key": "secret-key"},
+        )
+
+    assert "api_key" not in result["llm_config"]
+    summary = graph.summarize_telemetry(result)
+    assert summary["provider"] == "groq"
+    assert summary["total_input_tokens"] == 400
+    assert summary["total_output_tokens"] == 240
+    assert summary["total_tokens"] == 640

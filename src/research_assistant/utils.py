@@ -75,20 +75,40 @@ def _section_heading_regex(section_num: int, title: str) -> str:
     )
 
 
+def normalize_citations(text: str) -> str:
+    """
+    Normalize Unicode citation brackets (e.g. 【S1】 or ［S1］) and
+    comma-separated brackets (e.g. [S1, S2]) into standard [S1] markers.
+    """
+
+    if not text:
+        return text
+
+    normalized = text.replace("【", "[").replace("】", "]")
+    normalized = normalized.replace("［", "[").replace("］", "]")
+
+    def _expand_group(match: re.Match) -> str:
+        ids = re.findall(r"S\d+", match.group(0))
+        return ", ".join(f"[{sid}]" for sid in ids)
+
+    return re.sub(r"\[(?:\s*S\d+\s*,)+\s*S\d+\s*\]", _expand_group, normalized)
+
+
 def get_report_body(report: str) -> str:
     """
     Remove the bibliography before checking citations.
     """
 
+    cleaned_report = normalize_citations(report)
     sources_heading = re.search(
         rf"(?im){_section_heading_regex(8, 'Sources')}",
-        report
+        cleaned_report
     )
 
     if sources_heading:
-        return report[:sources_heading.start()].strip()
+        return cleaned_report[:sources_heading.start()].strip()
 
-    return report.strip()
+    return cleaned_report.strip()
 
 
 def citation_coverage(report: str, sources: list[dict]) -> float:
@@ -146,6 +166,8 @@ def validate_report(
             "valid": False,
             "errors": ["The generated report is empty."]
         }
+
+    report = normalize_citations(report)
 
     # Required report sections
     required_sections = [
@@ -484,8 +506,9 @@ def build_download_report(
     """
 
     sources = result.get("sources", [])
+    normalized_report = normalize_citations(report)
     verified_report = with_verified_sources(
-        report=report,
+        report=normalized_report,
         sources=sources,
     )
 

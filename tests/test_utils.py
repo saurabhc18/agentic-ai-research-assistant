@@ -5,6 +5,7 @@ from research_assistant.utils import (
     format_source_references,
     format_sources,
     citation_coverage,
+    normalize_citations,
     validate_report,
     with_verified_sources,
 )
@@ -247,6 +248,25 @@ def test_evaluate_citation_groundedness_flags_invented_percentage_and_mismatch()
     assert bad_res["score"] == 0.0
     assert len(bad_res["ungrounded_claims"]) == 2
     assert "79%" in bad_res["ungrounded_claims"][0]["reason"]
+
+
+def test_normalize_citations_handles_unicode_and_grouped_brackets():
+
+    raw = "RAG improves accuracy 【S1】【S2】 and lowers cost ［S3, S4］."
+    normalized = normalize_citations(raw)
+    assert normalized == "RAG improves accuracy [S1][S2] and lowers cost [S3], [S4]."
+
+    sources = [
+        {"source_id": "S1", "title": "RAG", "content": "RAG improves accuracy."},
+        {"source_id": "S2", "title": "Enterprise", "content": "Accuracy in enterprise."},
+        {"source_id": "S3", "title": "Cost", "content": "Lowers cost."},
+        {"source_id": "S4", "title": "TCO", "content": "Cost savings."},
+    ]
+    assert citation_coverage(raw, sources) == 1.0
+    assert evaluate_citation_groundedness(raw, sources)["score"] == 1.0
+
+    unicode_report = VALID_REPORT.replace("[S1]", "【S1】").replace("[S2]", "【S2】")
+    assert validate_report(unicode_report, sources[:2])["valid"] is True
 
 
 def test_format_source_references_compacts_overlong_urls():

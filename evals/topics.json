@@ -1,0 +1,32 @@
+[
+  {
+    "id": "rag-vs-finetuning",
+    "category": "AI Architecture",
+    "topic": "Impact of retrieval-augmented generation (RAG) vs. fine-tuning on enterprise LLM accuracy, cost, and latency"
+  },
+  {
+    "id": "genai-se-productivity",
+    "category": "Software Engineering",
+    "topic": "Impact of generative AI on software engineering productivity, developer skills, and security"
+  },
+  {
+    "id": "ai-coding-security",
+    "category": "AppSec",
+    "topic": "Security risks of AI coding assistants and LLM agents: prompt injection, dependency hallucinations, and enterprise mitigations"
+  },
+  {
+    "id": "solid-state-ev",
+    "category": "Clean Tech",
+    "topic": "Impact of solid-state batteries on electric vehicle range, manufacturing cost, and supply chains"
+  },
+  {
+    "id": "genai-healthcare",
+    "category": "Healthcare",
+    "topic": "Clinical benefits, privacy risks, and regulatory challenges of generative AI in healthcare diagnostics"
+  },
+  {
+    "id": "wasm-edge",
+    "category": "Systems",
+    "topic": "Adoption of WebAssembly beyond the browser: serverless edge computing, security sandboxing, and tooling limitations"
+  }
+]

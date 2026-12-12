@@ -1,4 +1,5 @@
 
+import json
 import os
 import sys
 import time
@@ -13,7 +14,12 @@ sys.path.insert(
     os.path.join(os.path.dirname(__file__), "src")
 )
 
-from research_assistant.graph import stream_research
+from research_assistant.graph import stream_research, summarize_telemetry
+from research_assistant.llm_provider import (
+    LLMConfig,
+    PROVIDER_PRESETS,
+    fetch_available_models,
+)
 from research_assistant.utils import (
     build_download_report,
     citation_coverage,
@@ -40,9 +46,14 @@ def format_step_line(event: dict) -> str:
         event.get("node", "Agent").title(),
     )
     duration = event.get("duration", 0.0)
+    total_tokens = int(event.get("total_tokens", 0))
     summary = event.get("summary", "Completed.")
 
-    return f"**{agent_name}** ({duration:.1f}s): {summary}"
+    metrics = f"{duration:.1f}s"
+    if total_tokens > 0:
+        metrics += f" | {total_tokens:,} tok"
+
+    return f"**{agent_name}** ({metrics}): {summary}"
 
 
 # ---------------------------------
@@ -65,6 +76,123 @@ if "research_result" not in st.session_state:
 
 if "execution_time" not in st.session_state:
     st.session_state.execution_time = 0.0
+
+if "model_catalog_cache" not in st.session_state:
+    st.session_state.model_catalog_cache = {}
+
+
+# ---------------------------------
+# SIDEBAR: LLM BACKEND SETTINGS
+# ---------------------------------
+
+provider_keys = list(PROVIDER_PRESETS.keys())
+default_provider = os.getenv("LLM_PROVIDER", "ollama").strip().lower()
+if default_provider not in provider_keys:
+    default_provider = "ollama"
+
+with st.sidebar:
+
+    st.header("⚙️ Model & Provider")
+
+    selected_provider = st.selectbox(
+        "LLM Backend",
+        options=provider_keys,
+        index=provider_keys.index(default_provider),
+        format_func=lambda key: PROVIDER_PRESETS[key]["label"],
+    )
+
+    preset = PROVIDER_PRESETS[selected_provider]
+    selected_base_url = preset["base_url"]
+    selected_api_key = ""
+
+    if selected_provider == "ollama":
+        selected_base_url = st.text_input(
+            "Ollama Base URL (optional)",
+            value=os.getenv("OLLAMA_BASE_URL", ""),
+            placeholder="http://localhost:11434",
+        )
+    else:
+        if selected_provider == "openai_compatible":
+            selected_base_url = st.text_input(
+                "API Base URL",
+                value=os.getenv("OPENAI_BASE_URL", ""),
+                placeholder="https://api.example.com/v1",
+            )
+
+        env_key_name = preset["env_key"]
+        has_env_key = bool(
+            (env_key_name and os.getenv(env_key_name, "").strip())
+            or os.getenv("OPENAI_API_KEY", "").strip()
+        )
+        selected_api_key = st.text_input(
+            f"API Key ({env_key_name or 'OPENAI_API_KEY'})",
+            value="",
+            type="password",
+            placeholder="Using key from .env" if has_env_key else "Paste API key",
+        )
+
+    cache_key = (
+        selected_provider,
+        selected_base_url.strip(),
+        hash(selected_api_key.strip()) if selected_api_key.strip() else 0,
+    )
+
+    refresh_models = st.button("Refresh Available Models")
+    should_auto_fetch = (
+        selected_provider != "ollama"
+        and bool(selected_api_key.strip())
+        and cache_key not in st.session_state.model_catalog_cache
+    )
+
+    if refresh_models or should_auto_fetch:
+        models, fetch_err = fetch_available_models(
+            provider=selected_provider,
+            base_url=selected_base_url,
+            api_key=selected_api_key,
+        )
+        st.session_state.model_catalog_cache[cache_key] = (models, fetch_err)
+
+    cached_models, cached_err = st.session_state.model_catalog_cache.get(
+        cache_key,
+        ([], ""),
+    )
+
+    default_model = (
+        os.getenv("OLLAMA_MODEL", preset["default_model"])
+        if selected_provider == "ollama"
+        else os.getenv("LLM_MODEL", "") or preset["default_model"]
+    )
+
+    if cached_models:
+        model_options = cached_models + ["Custom..."]
+        default_idx = (
+            model_options.index(default_model)
+            if default_model in model_options
+            else 0
+        )
+        chosen = st.selectbox(
+            "Available Models (live)",
+            options=model_options,
+            index=default_idx,
+        )
+        if chosen == "Custom...":
+            selected_model = st.text_input("Custom Model Name", value=default_model)
+        else:
+            selected_model = chosen
+    else:
+        if cached_err:
+            st.caption(f"Could not fetch model list: {cached_err}")
+        selected_model = st.text_input(
+            "Model Name",
+            value=default_model,
+        )
+
+    selected_llm_config = LLMConfig(
+        provider=selected_provider,
+        model=selected_model,
+        api_key=selected_api_key,
+        base_url=selected_base_url,
+    ).model_dump()
 
 
 # ---------------------------------
@@ -131,7 +259,11 @@ if st.button("Start Research", type="primary"):
                             state="running",
                         )
 
-                result = stream_research(topic, on_step=handle_step)
+                result = stream_research(
+                    topic,
+                    on_step=handle_step,
+                    llm_config=selected_llm_config,
+                )
 
                 status.update(
                     label="Research pipeline completed!",
@@ -152,10 +284,18 @@ if st.button("Start Research", type="primary"):
             # Clear any previous result after a failed run
             st.session_state.research_result = None
 
-            if "Web research failed" in str(error):
+            error_text = str(error)
+            if "Web research failed" in error_text:
                 st.error(
                     "Web search could not retrieve valid public sources. "
                     "Please check your internet connection and retry."
+                )
+            elif "API key required" in error_text:
+                st.error(error_text)
+            elif selected_provider != "ollama":
+                st.error(
+                    f"Research failed for provider '{selected_provider}'. "
+                    "Verify your API key, model name, and base URL."
                 )
             else:
                 st.error(
@@ -377,10 +517,29 @@ if result is not None:
 
         if step_events:
 
-            with st.expander("Agent Execution Timeline"):
+            telemetry = summarize_telemetry(result)
+
+            with st.expander("Agent Execution Telemetry & JSON Trace"):
+
+                st.caption(
+                    f"Backend: `{telemetry['provider']}` / `{telemetry['model']}` | "
+                    f"Total Tokens: `{telemetry['total_tokens']:,}` "
+                    f"(`{telemetry['total_input_tokens']:,}` in / "
+                    f"`{telemetry['total_output_tokens']:,}` out)"
+                )
 
                 for event in step_events:
                     st.markdown(f"- {format_step_line(event)}")
+
+                trace_bytes = json.dumps(telemetry, indent=2).encode("utf-8")
+                st.download_button(
+                    label="Download Run Trace (JSON)",
+                    data=trace_bytes,
+                    file_name="research_run_trace.json",
+                    mime="application/json",
+                    key="download_run_trace",
+                    on_click="ignore",
+                )
 
         # ---------------------------------
         # BUILD COMPLETE DOWNLOAD REPORT
