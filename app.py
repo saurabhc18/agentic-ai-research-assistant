@@ -13,12 +13,36 @@ sys.path.insert(
     os.path.join(os.path.dirname(__file__), "src")
 )
 
-from research_assistant.graph import run_research
+from research_assistant.graph import stream_research
 from research_assistant.utils import (
     build_download_report,
     citation_coverage,
+    evaluate_citation_groundedness,
     with_verified_sources,
 )
+
+
+AGENT_LABELS = {
+    "planner": "Planner Agent",
+    "researcher": "Researcher Agent",
+    "analyst": "Analyst Agent",
+    "adaptive_researcher": "Adaptive Re-Search Agent",
+    "writer": "Writer Agent",
+    "reviewer": "Reviewer Agent",
+}
+
+
+def format_step_line(event: dict) -> str:
+    """Format a streamed node completion event for Streamlit display."""
+
+    agent_name = AGENT_LABELS.get(
+        event.get("node", ""),
+        event.get("node", "Agent").title(),
+    )
+    duration = event.get("duration", 0.0)
+    summary = event.get("summary", "Completed.")
+
+    return f"**{agent_name}** ({duration:.1f}s): {summary}"
 
 
 # ---------------------------------
@@ -86,11 +110,34 @@ if st.button("Start Research", type="primary"):
             # Track execution time
             start_time = time.perf_counter()
 
-            with st.spinner(
-                "AI agents are researching your topic..."
-            ):
+            with st.status(
+                "Running Planner Agent...",
+                expanded=True,
+            ) as status:
 
-                result = run_research(topic)
+                def handle_step(event: dict):
+
+                    st.markdown(f"- {format_step_line(event)}")
+
+                    next_node = event.get("next_node")
+
+                    if next_node:
+                        next_label = AGENT_LABELS.get(
+                            next_node,
+                            next_node.title(),
+                        )
+                        status.update(
+                            label=f"Running {next_label}...",
+                            state="running",
+                        )
+
+                result = stream_research(topic, on_step=handle_step)
+
+                status.update(
+                    label="Research pipeline completed!",
+                    state="complete",
+                    expanded=False,
+                )
 
             execution_time = time.perf_counter() - start_time
 
@@ -105,10 +152,16 @@ if st.button("Start Research", type="primary"):
             # Clear any previous result after a failed run
             st.session_state.research_result = None
 
-            st.error(
-                "Research failed. Check that Ollama is running "
-                "and that your model is installed."
-            )
+            if "Web research failed" in str(error):
+                st.error(
+                    "Web search could not retrieve valid public sources. "
+                    "Please check your internet connection and retry."
+                )
+            else:
+                st.error(
+                    "Research failed. Check that Ollama is running "
+                    "and that your model is installed."
+                )
 
             st.exception(error)
 
@@ -148,6 +201,16 @@ if result is not None:
 
         coverage_percentage = coverage * 100
 
+        groundedness_score = result.get("groundedness_score")
+        ungrounded_claims = result.get("ungrounded_claims", [])
+
+        if groundedness_score is None:
+            groundedness = evaluate_citation_groundedness(report, sources)
+            groundedness_score = groundedness["score"]
+            ungrounded_claims = groundedness["ungrounded_claims"]
+
+        groundedness_percentage = groundedness_score * 100
+
         minutes = int(execution_time // 60)
         seconds = int(execution_time % 60)
 
@@ -168,7 +231,7 @@ if result is not None:
             "Performance and quality metrics for this research run."
         )
 
-        col1, col2, col3, col4 = st.columns(4)
+        col1, col2, col3, col4, col5 = st.columns(5)
 
         with col1:
             st.metric(
@@ -189,6 +252,12 @@ if result is not None:
             )
 
         with col4:
+            st.metric(
+                label="Groundedness",
+                value=f"{groundedness_percentage:.1f}%",
+            )
+
+        with col5:
             st.metric(
                 label="Execution Time",
                 value=execution_display,
@@ -242,6 +311,11 @@ if result is not None:
             f"{coverage_percentage:.1f}%"
         )
 
+        st.write(
+            f"Groundedness Score: "
+            f"{groundedness_percentage:.1f}%"
+        )
+
         review_feedback = result.get("review_feedback", "").strip()
 
         if review_feedback:
@@ -250,35 +324,63 @@ if result is not None:
                 f"Reviewer Feedback: {review_feedback}"
             )
 
+        if ungrounded_claims:
+
+            with st.expander(f"Flagged Ungrounded Claims ({len(ungrounded_claims)})"):
+
+                for claim in ungrounded_claims:
+                    st.markdown(
+                        f"- **{claim.get('reason', 'Unverified')}**: {claim.get('sentence', '')}"
+                    )
+
         # ---------------------------------
-        # RESEARCH SOURCES
+        # RETRIEVED EVIDENCE INSPECTOR
         # ---------------------------------
 
-        st.subheader("Research Sources")
+        st.subheader("Retrieved Evidence Inspector")
+
+        st.caption(
+            "Inspect the web sources and extracted evidence snippets "
+            "used by the Analyst and Writer agents."
+        )
 
         for index, source in enumerate(
             sources,
             start=1
         ):
 
+            source_id = source.get("source_id", f"S{index}")
             title = source.get("title", "Unknown title")
             url = source.get("url", "")
+            query_used = source.get("query", "")
+            snippet = source.get("content", "").strip()
+            extraction_status = source.get("extraction_status", "snippet_fallback")
+            status_label = (
+                "Full-page extracted"
+                if extraction_status == "extracted"
+                else "Search snippet fallback"
+            )
 
-            if url.startswith(("http://", "https://")):
+            with st.expander(f"[{source_id}] {title} ({status_label})"):
 
-                st.markdown(
-                    f"[S{index}] [{title}]({url})"
-                )
+                if url.startswith(("http://", "https://")):
+                    st.markdown(f"**URL:** [{url}]({url})")
+                else:
+                    st.caption(f"URL: {url or 'Unavailable'}")
 
-            else:
+                if query_used:
+                    st.caption(f"Search query: {query_used} | Mode: {status_label}")
 
-                st.markdown(
-                    f"**[S{index}] {title}**"
-                )
+                st.write(snippet or "No evidence snippet extracted.")
 
-                st.caption(
-                    f"URL: {url or 'Unavailable'}"
-                )
+        step_events = result.get("step_events", [])
+
+        if step_events:
+
+            with st.expander("Agent Execution Timeline"):
+
+                for event in step_events:
+                    st.markdown(f"- {format_step_line(event)}")
 
         # ---------------------------------
         # BUILD COMPLETE DOWNLOAD REPORT
@@ -293,6 +395,7 @@ if result is not None:
             result=result,
             coverage_percentage=coverage_percentage,
             execution_display=execution_display,
+            groundedness_percentage=groundedness_percentage,
         )
 
         # Convert complete report to UTF-8 bytes

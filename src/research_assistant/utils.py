@@ -13,6 +13,14 @@ def assign_source_ids(sources: list[dict]) -> list[dict]:
     return sources
 
 
+def _compact_url(url: str, max_len: int = 120) -> str:
+    """Shorten overly long tracking URLs in LLM prompts."""
+
+    if len(url) <= max_len:
+        return url
+    return url[:max_len] + "..."
+
+
 def format_sources(sources: list[dict]) -> str:
     """
     Format retrieved sources as evidence for the Analyst.
@@ -23,12 +31,13 @@ def format_sources(sources: list[dict]) -> str:
     for index, source in enumerate(sources, start=1):
 
         source_id = source.get("source_id", f"S{index}")
+        url = _compact_url(source.get("url", "No URL available"))
 
         formatted.append(
             f"""
 [{source_id}]
 Title: {source.get('title', 'Unknown title')}
-URL: {source.get('url', 'No URL available')}
+URL: {url}
 Evidence: {source.get('content', '')}
 """
         )
@@ -38,7 +47,7 @@ Evidence: {source.get('content', '')}
 
 def format_source_references(sources: list[dict]) -> str:
     """
-    Format source titles and URLs for the Writer.
+    Format compact source references for the Writer and Reviewer.
     """
 
     references = []
@@ -47,13 +56,23 @@ def format_source_references(sources: list[dict]) -> str:
 
         source_id = source.get("source_id", f"S{index}")
         title = source.get("title", "Unknown title")
-        url = source.get("url", "")
+        url = _compact_url(source.get("url", ""))
 
         references.append(
-            f"[{source_id}] {title}\nURL: {url or 'Unavailable'}"
+            f"[{source_id}] {title} ({url or 'Unavailable'})"
         )
 
-    return "\n\n".join(references)
+    return "\n".join(references)
+
+
+def _section_heading_regex(section_num: int, title: str) -> str:
+    """Match a Markdown heading with optional section numbering."""
+
+    return (
+        rf"^\s*\**\s*#{{1,6}}\s*(?:{section_num}\.\s*)?"
+        + re.escape(title)
+        + r"\b.*$"
+    )
 
 
 def get_report_body(report: str) -> str:
@@ -62,7 +81,7 @@ def get_report_body(report: str) -> str:
     """
 
     sources_heading = re.search(
-        r"(?im)^\s*\**\s*#{1,6}\s*8\.\s*Sources\b.*$",
+        rf"(?im){_section_heading_regex(8, 'Sources')}",
         report
     )
 
@@ -99,13 +118,24 @@ def citation_coverage(report: str, sources: list[dict]) -> float:
     return len(cited_sources) / len(sources)
 
 
-def validate_report(report: str, sources: list[dict]) -> dict:
+def _source_sort_key(source_id: str) -> tuple[int, str]:
+
+    if source_id.startswith("S") and source_id[1:].isdigit():
+        return (0, f"{int(source_id[1:]):06d}")
+    return (1, source_id)
+
+
+def validate_report(
+    report: str,
+    sources: list[dict],
+    min_citation_coverage: float = 0.75,
+) -> dict:
     """
     Perform deterministic checks before a report can
     be approved by the Reviewer.
 
-    This does not evaluate factual accuracy.
-    It checks report structure and basic completeness.
+    Checks structure, completeness, valid citation IDs,
+    and minimum citation coverage across retrieved sources.
     """
 
     errors = []
@@ -119,37 +149,34 @@ def validate_report(report: str, sources: list[dict]) -> dict:
 
     # Required report sections
     required_sections = [
-        "1. Executive Summary",
-        "2. Introduction",
-        "3. Research Questions",
-        "4. Key Findings",
-        "5. Detailed Analysis",
-        "6. Limitations",
-        "7. Conclusion",
-        "8. Sources",
+        (1, "Executive Summary"),
+        (2, "Introduction"),
+        (3, "Research Questions"),
+        (4, "Key Findings"),
+        (5, "Detailed Analysis"),
+        (6, "Limitations"),
+        (7, "Conclusion"),
+        (8, "Sources"),
     ]
 
     section_matches = []
 
-    for section in required_sections:
+    for section_num, title in required_sections:
 
-        section_pattern = (
-            r"(?im)^\s*\**\s*#{1,6}\s*"
-            + re.escape(section)
-            + r"\b.*$"
-        )
+        label = f"{section_num}. {title}"
+        section_pattern = rf"(?im){_section_heading_regex(section_num, title)}"
 
         match = re.search(section_pattern, report)
 
         if not match:
 
             errors.append(
-                f"Missing required section: {section}"
+                f"Missing required section: {label}"
             )
 
         else:
 
-            section_matches.append((section, match))
+            section_matches.append((label, match))
 
     # Ensure present sections are not empty headings
     ordered_matches = sorted(
@@ -188,9 +215,9 @@ def validate_report(report: str, sources: list[dict]) -> dict:
 
     # Extract the Conclusion section
     conclusion_match = re.search(
-        r"(?ims)^\s*\**\s*#{1,6}\s*7\.\s*Conclusion\b.*?\n"
+        r"(?ims)^\s*\**\s*#{1,6}\s*(?:7\.\s*)?Conclusion\b.*?\n"
         r"(.*?)"
-        r"(?=^\s*\**\s*#{1,6}\s*8\.\s*Sources\b|\Z)",
+        r"(?=^\s*\**\s*#{1,6}\s*(?:8\.\s*)?Sources\b|\Z)",
         report
     )
 
@@ -245,12 +272,162 @@ def validate_report(report: str, sources: list[dict]) -> dict:
 
         errors.append(
             "The report contains unknown citation IDs: "
-            + ", ".join(sorted(unknown_ids))
+            + ", ".join(sorted(unknown_ids, key=_source_sort_key))
         )
+
+    if cited_ids and valid_source_ids and min_citation_coverage > 0:
+
+        matched_ids = cited_ids & valid_source_ids
+        coverage = len(matched_ids) / len(valid_source_ids)
+
+        if coverage < min_citation_coverage:
+            uncited_ids = sorted(
+                valid_source_ids - matched_ids,
+                key=_source_sort_key,
+            )
+            errors.append(
+                f"Citation coverage is too low ({coverage * 100:.0f}%, "
+                f"minimum {min_citation_coverage * 100:.0f}%). "
+                f"Cite these missing sources in the body: {', '.join(uncited_ids)}."
+            )
 
     return {
         "valid": len(errors) == 0,
         "errors": errors,
+    }
+
+
+GROUNDEDNESS_STOPWORDS = {
+    "about", "according", "across", "also", "although", "analysis",
+    "based", "because", "been", "being", "between", "both", "could",
+    "demonstrates", "details", "discuss", "discusses", "does", "during",
+    "each", "effective", "effectively", "emphasize", "emphasizes",
+    "ensure", "ensuring", "evidence", "findings", "focus", "focuses",
+    "from", "further", "have", "having", "highlight", "highlights",
+    "however", "impact", "important", "include", "including", "indicate",
+    "indicates", "into", "literature", "many", "more", "most", "must",
+    "need", "needs", "note", "notes", "only", "other", "overall",
+    "paper", "papers", "potential", "potentially", "present", "provide",
+    "provides", "report", "reported", "research", "results", "section",
+    "several", "should", "show", "shows", "significant", "significantly",
+    "some", "source", "sources", "states", "studies", "study", "such",
+    "suggest", "suggests", "that", "their", "them", "there", "these",
+    "they", "this", "those", "through", "toward", "towards", "underscore",
+    "underscores", "using", "various", "well", "were", "what", "when",
+    "where", "which", "while", "with", "within", "would",
+}
+
+
+def evaluate_citation_groundedness(
+    report: str,
+    sources: list[dict],
+) -> dict:
+    """
+    Verify sentence-level alignment between cited claims and retrieved
+    source text, catching invented percentages or unrelated citations.
+    """
+
+    if not report or not sources:
+        return {
+            "score": 0.0,
+            "cited_sentences": 0,
+            "supported_sentences": 0,
+            "ungrounded_claims": [],
+        }
+
+    source_lookup: dict[str, str] = {}
+    for index, source in enumerate(sources, start=1):
+        source_id = source.get("source_id", f"S{index}")
+        combined = " ".join([
+            source.get("title", ""),
+            source.get("content", ""),
+            source.get("snippet", ""),
+        ]).lower()
+        source_lookup[source_id] = combined
+
+    report_body = get_report_body(report)
+    sentences = [
+        segment.strip()
+        for segment in re.split(r"(?<=[.!?])\s+|\n+", report_body)
+        if segment.strip()
+    ]
+
+    cited_sentences = 0
+    supported_sentences = 0
+    ungrounded_claims = []
+
+    for sentence in sentences:
+        cited_ids = re.findall(r"\[(S\d+)\]", sentence)
+        if not cited_ids:
+            continue
+
+        # Skip pure reference list lines if any leaked before Sources
+        if re.match(r"^\d+\.\s*\[S\d+\]", sentence):
+            continue
+
+        cited_sentences += 1
+        cited_texts = [
+            source_lookup[sid]
+            for sid in cited_ids
+            if sid in source_lookup
+        ]
+        if not cited_texts:
+            ungrounded_claims.append({
+                "sentence": sentence[:180],
+                "cited_ids": cited_ids,
+                "reason": "Unknown citation ID.",
+            })
+            continue
+
+        combined_source_text = " ".join(cited_texts)
+
+        # Check explicit percentages cited in the claim
+        percentages = re.findall(r"\b\d+(?:\.\d+)?%", sentence)
+        missing_pct = [
+            pct for pct in percentages
+            if pct not in combined_source_text
+        ]
+        if missing_pct:
+            ungrounded_claims.append({
+                "sentence": sentence[:180],
+                "cited_ids": cited_ids,
+                "reason": f"Percentage {', '.join(missing_pct)} not found in {', '.join(cited_ids)}.",
+            })
+            continue
+
+        claim_text = re.sub(r"\[S\d+\]", " ", sentence).lower()
+        tokens = [
+            word for word in re.findall(r"[a-z]{4,}", claim_text)
+            if word not in GROUNDEDNESS_STOPWORDS
+        ]
+
+        if not tokens:
+            supported_sentences += 1
+            continue
+
+        source_words = set(re.findall(r"[a-z]{4,}", combined_source_text))
+        overlap = [tok for tok in tokens if tok in source_words]
+
+        if overlap:
+            supported_sentences += 1
+        else:
+            ungrounded_claims.append({
+                "sentence": sentence[:180],
+                "cited_ids": cited_ids,
+                "reason": f"No key terms matched in {', '.join(cited_ids)}.",
+            })
+
+    score = (
+        supported_sentences / cited_sentences
+        if cited_sentences > 0
+        else 0.0
+    )
+
+    return {
+        "score": score,
+        "cited_sentences": cited_sentences,
+        "supported_sentences": supported_sentences,
+        "ungrounded_claims": ungrounded_claims,
     }
 
 
@@ -299,16 +476,22 @@ def build_download_report(
     result: dict,
     coverage_percentage: float,
     execution_display: str,
+    groundedness_percentage: float | None = None,
 ) -> str:
     """
     Build a complete downloadable research report containing the
     AI-generated body, verified source list, and reviewer results.
     """
 
+    sources = result.get("sources", [])
     verified_report = with_verified_sources(
         report=report,
-        sources=result.get("sources", []),
+        sources=sources,
     )
+
+    if groundedness_percentage is None:
+        groundedness = evaluate_citation_groundedness(report, sources)
+        groundedness_percentage = groundedness["score"] * 100
 
     if result.get("approved", False):
         review_status = "Approved"
@@ -325,6 +508,7 @@ def build_download_report(
 - **Reviewer Status:** {review_status}
 - **Quality Score:** {result.get('review_score', 0)}/5
 - **Citation Coverage:** {coverage_percentage:.1f}%
+- **Groundedness Score:** {groundedness_percentage:.1f}%
 - **Execution Time:** {execution_display}
 """
 

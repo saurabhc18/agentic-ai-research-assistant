@@ -1,6 +1,8 @@
 
 from research_assistant.utils import (
     build_download_report,
+    evaluate_citation_groundedness,
+    format_source_references,
     format_sources,
     citation_coverage,
     validate_report,
@@ -164,3 +166,96 @@ def test_with_verified_sources_replaces_truncated_bibliography():
     assert "https://exam\n" not in repaired
     assert "[Source Two](https://example.com/two)" in repaired
     assert repaired.count("# 8. Sources") == 1
+
+
+def test_validate_report_accepts_unnumbered_markdown_headings():
+
+    unnumbered = (
+        VALID_REPORT
+        .replace("# 1. Executive Summary", "### Executive Summary")
+        .replace("# 2. Introduction", "### Introduction")
+        .replace("# 3. Research Questions", "### Research Questions")
+        .replace("# 4. Key Findings", "### Key Findings")
+        .replace("# 5. Detailed Analysis", "### Detailed Analysis")
+        .replace("# 6. Limitations", "### Limitations")
+        .replace("# 7. Conclusion", "### Conclusion")
+        .replace("# 8. Sources", "### Sources")
+    )
+
+    sources = [
+        {"source_id": "S1", "title": "One", "url": "https://example.com/one"},
+        {"source_id": "S2", "title": "Two", "url": "https://example.com/two"},
+    ]
+
+    result = validate_report(unnumbered, sources)
+    assert result["valid"] is True
+    assert result["errors"] == []
+
+    body = with_verified_sources(unnumbered, sources)
+    assert body.count("# 8. Sources") == 1
+    assert "### Sources" not in body
+
+
+def test_validate_report_rejects_low_citation_coverage_and_lists_missing_ids():
+
+    sources = [
+        {"source_id": "S1", "title": "One", "url": "https://example.com/1"},
+        {"source_id": "S2", "title": "Two", "url": "https://example.com/2"},
+        {"source_id": "S3", "title": "Three", "url": "https://example.com/3"},
+        {"source_id": "S4", "title": "Four", "url": "https://example.com/4"},
+    ]
+
+    only_s1_report = VALID_REPORT.replace("[S2]", "[S1]")
+    result = validate_report(only_s1_report, sources)
+
+    assert result["valid"] is False
+    assert any("S2, S3, S4" in err for err in result["errors"])
+
+
+def test_evaluate_citation_groundedness_flags_invented_percentage_and_mismatch():
+
+    sources = [
+        {
+            "source_id": "S1",
+            "title": "AI Testing Productivity",
+            "content": "Automated regression testing improved throughput by 24% across pilot teams.",
+        },
+        {
+            "source_id": "S2",
+            "title": "Security Governance",
+            "content": "Static analysis and secret scanning prevent leaked credentials.",
+        },
+    ]
+
+    grounded_report = (
+        "# 1. Executive Summary\n"
+        "Automated regression testing improved throughput by 24% across pilot teams [S1]. "
+        "Static analysis and secret scanning help prevent leaked credentials [S2].\n"
+        "# 8. Sources\n1. [S1] AI Testing Productivity"
+    )
+    ok_res = evaluate_citation_groundedness(grounded_report, sources)
+    assert ok_res["score"] == 1.0
+    assert ok_res["ungrounded_claims"] == []
+
+    hallucinated_report = (
+        "# 1. Executive Summary\n"
+        "Automated testing improved velocity by 79% in enterprise teams [S1]. "
+        "Quantum blockchain compilers eliminate latency [S2].\n"
+        "# 8. Sources\n1. [S1] AI Testing Productivity"
+    )
+    bad_res = evaluate_citation_groundedness(hallucinated_report, sources)
+    assert bad_res["score"] == 0.0
+    assert len(bad_res["ungrounded_claims"]) == 2
+    assert "79%" in bad_res["ungrounded_claims"][0]["reason"]
+
+
+def test_format_source_references_compacts_overlong_urls():
+
+    long_url = "https://example.com/article?" + ("a=1&" * 60)
+    refs = format_source_references([
+        {"source_id": "S1", "title": "Long URL Article", "url": long_url}
+    ])
+
+    assert "[S1] Long URL Article" in refs
+    assert "..." in refs
+    assert len(refs) < 200

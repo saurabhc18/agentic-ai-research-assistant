@@ -1,9 +1,11 @@
 import time
-from typing import TypedDict
+from typing import Callable, TypedDict
 
 from langgraph.graph import StateGraph, START, END
 
 from research_assistant.agents import (
+    AnalysisResult,
+    adaptive_research_agent,
     planner_agent,
     researcher_agent,
     analyst_agent,
@@ -13,6 +15,8 @@ from research_assistant.agents import (
 
 from research_assistant.utils import (
     assign_source_ids,
+    citation_coverage,
+    evaluate_citation_groundedness,
     validate_report,
 )
 
@@ -31,6 +35,10 @@ class ResearchState(TypedDict):
     sources: list[dict]
 
     findings: str
+    evidence_gaps: list[str]
+    follow_up_query: str
+    research_retries: int
+    new_sources_added: bool
     report: str
 
     approved: bool
@@ -40,6 +48,9 @@ class ResearchState(TypedDict):
     retry_count: int
 
     validation_errors: list[str]
+    groundedness_score: float
+    ungrounded_claims: list[dict]
+    step_events: list[dict]
 
 
 # ---------------------------------
@@ -102,12 +113,25 @@ def analyst_node(state: ResearchState):
 
     print("[Analyst] Started analyzing evidence...", flush=True)
 
-    findings = analyst_agent(
+    result = analyst_agent(
         topic=state["topic"],
         questions=state["questions"],
         sources=state["sources"],
         feedback=state.get("review_feedback", ""),
     )
+
+    if isinstance(result, AnalysisResult):
+        findings = result.analysis
+        evidence_gaps = result.evidence_gaps
+        follow_up_query = result.follow_up_query
+    elif isinstance(result, dict):
+        findings = result.get("analysis", "")
+        evidence_gaps = result.get("evidence_gaps", [])
+        follow_up_query = result.get("follow_up_query", "")
+    else:
+        findings = str(result)
+        evidence_gaps = []
+        follow_up_query = ""
 
     print(
         f"[Analyst] Completed in "
@@ -117,6 +141,36 @@ def analyst_node(state: ResearchState):
 
     return {
         "findings": findings,
+        "evidence_gaps": evidence_gaps,
+        "follow_up_query": follow_up_query,
+    }
+
+
+def adaptive_researcher_node(state: ResearchState):
+
+    start = time.perf_counter()
+
+    follow_up_query = state.get("follow_up_query", "").strip()
+    existing_sources = list(state.get("sources", []))
+
+    new_sources = adaptive_research_agent(
+        follow_up_query=follow_up_query,
+        existing_sources=existing_sources,
+    )
+
+    merged_sources = assign_source_ids(existing_sources + new_sources)
+
+    print(
+        f"[Adaptive Researcher] Added {len(new_sources)} new source(s) in "
+        f"{time.perf_counter() - start:.1f}s",
+        flush=True,
+    )
+
+    return {
+        "sources": merged_sources,
+        "follow_up_query": "",
+        "research_retries": state.get("research_retries", 0) + 1,
+        "new_sources_added": len(new_sources) > 0,
     }
 
 
@@ -168,6 +222,15 @@ def reviewer_node(state: ResearchState):
     report = state["report"]
     sources = state["sources"]
 
+    groundedness = evaluate_citation_groundedness(
+        report=report,
+        sources=sources,
+    )
+    coverage = citation_coverage(
+        report=report,
+        sources=sources,
+    )
+
     # First perform deterministic validation
     validation = validate_report(
         report=report,
@@ -218,6 +281,8 @@ def reviewer_node(state: ResearchState):
             "review_feedback": feedback,
             "retry_count": retry_count,
             "validation_errors": validation_errors,
+            "groundedness_score": groundedness["score"],
+            "ungrounded_claims": groundedness["ungrounded_claims"],
         }
 
     # Only complete reports reach the AI Reviewer
@@ -231,6 +296,8 @@ def reviewer_node(state: ResearchState):
         report=report,
         questions=state["questions"],
         sources=sources,
+        coverage=coverage,
+        groundedness=groundedness,
     )
 
     retry_count = state.get("retry_count", 0)
@@ -251,12 +318,34 @@ def reviewer_node(state: ResearchState):
         "review_feedback": result.feedback,
         "retry_count": retry_count,
         "validation_errors": [],
+        "groundedness_score": groundedness["score"],
+        "ungrounded_claims": groundedness["ungrounded_claims"],
     }
 
 
 # ---------------------------------
 # CONDITIONAL ROUTING
 # ---------------------------------
+
+def analyst_router(state: ResearchState):
+
+    follow_up_query = state.get("follow_up_query", "").strip()
+    if follow_up_query and state.get("research_retries", 0) < 1:
+        print(
+            f"[Graph] Evidence gap detected. Running follow-up search: {follow_up_query}",
+            flush=True,
+        )
+        return "research_more"
+
+    return "write"
+
+
+def adaptive_research_router(state: ResearchState):
+
+    if state.get("new_sources_added", False):
+        return "analyze"
+
+    return "write"
 
 def review_router(state: ResearchState):
 
@@ -297,6 +386,7 @@ def build_graph():
     workflow.add_node("planner", planner_node)
     workflow.add_node("researcher", researcher_node)
     workflow.add_node("analyst", analyst_node)
+    workflow.add_node("adaptive_researcher", adaptive_researcher_node)
     workflow.add_node("writer", writer_node)
     workflow.add_node("reviewer", reviewer_node)
 
@@ -304,7 +394,22 @@ def build_graph():
 
     workflow.add_edge("planner", "researcher")
     workflow.add_edge("researcher", "analyst")
-    workflow.add_edge("analyst", "writer")
+    workflow.add_conditional_edges(
+        "analyst",
+        analyst_router,
+        {
+            "research_more": "adaptive_researcher",
+            "write": "writer",
+        },
+    )
+    workflow.add_conditional_edges(
+        "adaptive_researcher",
+        adaptive_research_router,
+        {
+            "analyze": "analyst",
+            "write": "writer",
+        },
+    )
     workflow.add_edge("writer", "reviewer")
 
     workflow.add_conditional_edges(
@@ -326,9 +431,9 @@ research_graph = build_graph()
 # RUN RESEARCH
 # ---------------------------------
 
-def run_research(topic: str):
+def create_initial_state(topic: str) -> ResearchState:
 
-    initial_state = {
+    return {
         "topic": topic,
 
         "questions": [],
@@ -337,6 +442,10 @@ def run_research(topic: str):
         "sources": [],
 
         "findings": "",
+        "evidence_gaps": [],
+        "follow_up_query": "",
+        "research_retries": 0,
+        "new_sources_added": False,
         "report": "",
 
         "approved": False,
@@ -346,6 +455,128 @@ def run_research(topic: str):
         "retry_count": 0,
 
         "validation_errors": [],
+        "groundedness_score": 0.0,
+        "ungrounded_claims": [],
+        "step_events": [],
     }
 
-    return research_graph.invoke(initial_state)
+
+def _summarize_node_event(
+    node_name: str,
+    updates: dict,
+) -> str:
+
+    if node_name == "planner":
+        q_count = len(updates.get("questions", []))
+        query_count = len(updates.get("queries", []))
+        return f"Generated {q_count} research questions and {query_count} search queries."
+
+    if node_name == "researcher":
+        sources = updates.get("sources", [])
+        source_count = len(sources)
+        extracted_count = sum(
+            1 for item in sources
+            if item.get("extraction_status") == "extracted"
+        )
+        return (
+            f"Collected {source_count} unique public sources "
+            f"({extracted_count} full-page extracted)."
+        )
+
+    if node_name == "analyst":
+        findings_len = len(updates.get("findings", ""))
+        follow_up = updates.get("follow_up_query", "").strip()
+        if follow_up:
+            return (
+                f"Synthesized evidence ({findings_len:,} chars); "
+                f"detected gap for follow-up: '{follow_up}'."
+            )
+        return f"Synthesized evidence analysis ({findings_len:,} chars)."
+
+    if node_name == "adaptive_researcher":
+        total = len(updates.get("sources", []))
+        if updates.get("new_sources_added", False):
+            return f"Expanded evidence pool to {total} sources."
+        return "No additional unique sources found; proceeding to report writing."
+
+    if node_name == "writer":
+        report_len = len(updates.get("report", ""))
+        return f"Generated research report draft ({report_len:,} chars)."
+
+    if node_name == "reviewer":
+        score = updates.get("review_score", 0)
+        grounded_pct = updates.get("groundedness_score", 0.0) * 100
+        if updates.get("approved", False):
+            return f"Approved report (Score: {score}/5, Groundedness: {grounded_pct:.0f}%)."
+        errors = updates.get("validation_errors", [])
+        if errors:
+            return f"Failed completeness checks ({len(errors)} issue(s)); requesting revision."
+        return f"Revision requested (Score: {score}/5, Groundedness: {grounded_pct:.0f}%)."
+
+    return "Step completed."
+
+
+def _infer_next_node(node_name: str, state: ResearchState) -> str | None:
+
+    if node_name == "planner":
+        return "researcher"
+    if node_name == "researcher":
+        return "analyst"
+    if node_name == "analyst":
+        if state.get("follow_up_query", "").strip() and state.get("research_retries", 0) < 1:
+            return "adaptive_researcher"
+        return "writer"
+    if node_name == "adaptive_researcher":
+        return "analyst" if state.get("new_sources_added", False) else "writer"
+    if node_name == "writer":
+        return "reviewer"
+    if node_name == "reviewer":
+        if state.get("approved", False) or state.get("retry_count", 0) >= 2:
+            return None
+        return "writer"
+
+    return None
+
+
+def stream_research(
+    topic: str,
+    on_step: Callable[[dict], None] | None = None,
+) -> ResearchState:
+    """
+    Execute the research workflow while streaming per-node completion
+    events and timings to an optional callback.
+    """
+
+    state = create_initial_state(topic)
+    step_events: list[dict] = []
+    step_start = time.perf_counter()
+
+    for chunk in research_graph.stream(state, stream_mode="updates"):
+        for node_name, updates in chunk.items():
+            duration = time.perf_counter() - step_start
+            step_start = time.perf_counter()
+
+            if isinstance(updates, dict):
+                state.update(updates)
+
+            event = {
+                "node": node_name,
+                "duration": duration,
+                "summary": _summarize_node_event(
+                    node_name,
+                    updates if isinstance(updates, dict) else {},
+                ),
+                "next_node": _infer_next_node(node_name, state),
+            }
+            step_events.append(event)
+
+            if on_step is not None:
+                on_step(event)
+
+    state["step_events"] = step_events
+    return state
+
+
+def run_research(topic: str):
+
+    return research_graph.invoke(create_initial_state(topic))
