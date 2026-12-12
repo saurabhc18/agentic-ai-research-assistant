@@ -1,0 +1,365 @@
+
+import os
+import sys
+import time
+
+import streamlit as st
+from dotenv import load_dotenv
+
+load_dotenv()
+
+sys.path.insert(
+    0,
+    os.path.join(os.path.dirname(__file__), "src")
+)
+
+from research_assistant.graph import run_research
+from research_assistant.utils import (
+    build_download_report,
+    citation_coverage,
+    with_verified_sources,
+)
+
+
+# ---------------------------------
+# STREAMLIT CONFIGURATION
+# ---------------------------------
+
+st.set_page_config(
+    page_title="Agentic Research Assistant",
+    page_icon="🔎",
+    layout="wide",
+)
+
+
+# ---------------------------------
+# SESSION STATE INITIALIZATION
+# ---------------------------------
+
+if "research_result" not in st.session_state:
+    st.session_state.research_result = None
+
+if "execution_time" not in st.session_state:
+    st.session_state.execution_time = 0.0
+
+
+# ---------------------------------
+# APPLICATION HEADER
+# ---------------------------------
+
+st.title("🔎 Agentic AI Research Assistant")
+
+st.write(
+    "Research a topic using multiple AI agents "
+    "that plan, search, analyze, write, and review."
+)
+
+
+# ---------------------------------
+# USER INPUT
+# ---------------------------------
+
+topic = st.text_area(
+    "Enter your research topic",
+    placeholder=(
+        "Example: Impact of generative AI "
+        "on software engineering"
+    ),
+    height=100,
+)
+
+
+# ---------------------------------
+# START RESEARCH
+# ---------------------------------
+
+if st.button("Start Research", type="primary"):
+
+    if not topic.strip():
+
+        st.warning("Please enter a research topic.")
+
+    else:
+
+        try:
+
+            # Track execution time
+            start_time = time.perf_counter()
+
+            with st.spinner(
+                "AI agents are researching your topic..."
+            ):
+
+                result = run_research(topic)
+
+            execution_time = time.perf_counter() - start_time
+
+            # Store research result across Streamlit reruns
+            st.session_state.research_result = result
+            st.session_state.execution_time = execution_time
+
+            st.success("Research completed!")
+
+        except Exception as error:
+
+            # Clear any previous result after a failed run
+            st.session_state.research_result = None
+
+            st.error(
+                "Research failed. Check that Ollama is running "
+                "and that your model is installed."
+            )
+
+            st.exception(error)
+
+
+# ---------------------------------
+# DISPLAY RESEARCH RESULTS
+# ---------------------------------
+
+result = st.session_state.research_result
+
+if result is not None:
+
+    report = result.get("report", "")
+
+    if not report.strip():
+
+        st.error("The generated report is empty.")
+
+    else:
+
+        execution_time = st.session_state.execution_time
+
+        # ---------------------------------
+        # CALCULATE EVALUATION METRICS
+        # ---------------------------------
+
+        sources = result.get("sources", [])
+
+        source_count = len(sources)
+
+        review_score = result.get("review_score", 0)
+
+        coverage = citation_coverage(
+            report,
+            sources
+        )
+
+        coverage_percentage = coverage * 100
+
+        minutes = int(execution_time // 60)
+        seconds = int(execution_time % 60)
+
+        if minutes > 0:
+            execution_display = f"{minutes}m {seconds}s"
+        else:
+            execution_display = f"{seconds}s"
+
+        # ---------------------------------
+        # EVALUATION DASHBOARD
+        # ---------------------------------
+
+        st.divider()
+
+        st.header("📊 Research Evaluation Dashboard")
+
+        st.caption(
+            "Performance and quality metrics for this research run."
+        )
+
+        col1, col2, col3, col4 = st.columns(4)
+
+        with col1:
+            st.metric(
+                label="Sources Retrieved",
+                value=source_count,
+            )
+
+        with col2:
+            st.metric(
+                label="Review Score",
+                value=f"{review_score}/5",
+            )
+
+        with col3:
+            st.metric(
+                label="Citation Coverage",
+                value=f"{coverage_percentage:.1f}%",
+            )
+
+        with col4:
+            st.metric(
+                label="Execution Time",
+                value=execution_display,
+            )
+
+        st.divider()
+
+        # ---------------------------------
+        # RESEARCH QUESTIONS
+        # ---------------------------------
+
+        st.subheader("Research Questions")
+
+        for question in result.get("questions", []):
+            st.markdown(f"- {question}")
+
+        # ---------------------------------
+        # RESEARCH REPORT
+        # ---------------------------------
+
+        st.subheader("Research Report")
+
+        display_report = with_verified_sources(report, sources)
+        st.markdown(display_report)
+
+        # ---------------------------------
+        # REVIEW RESULTS
+        # ---------------------------------
+
+        st.subheader("Review Results")
+
+        if result.get("approved", False):
+
+            st.success(
+                "Report approved by Reviewer Agent."
+            )
+
+        else:
+
+            st.warning(
+                "Report returned after reaching "
+                "the revision limit."
+            )
+
+        st.write(
+            f"Quality Score: {review_score}/5"
+        )
+
+        st.write(
+            f"Citation Coverage: "
+            f"{coverage_percentage:.1f}%"
+        )
+
+        review_feedback = result.get("review_feedback", "").strip()
+
+        if review_feedback:
+
+            st.write(
+                f"Reviewer Feedback: {review_feedback}"
+            )
+
+        # ---------------------------------
+        # RESEARCH SOURCES
+        # ---------------------------------
+
+        st.subheader("Research Sources")
+
+        for index, source in enumerate(
+            sources,
+            start=1
+        ):
+
+            title = source.get("title", "Unknown title")
+            url = source.get("url", "")
+
+            if url.startswith(("http://", "https://")):
+
+                st.markdown(
+                    f"[S{index}] [{title}]({url})"
+                )
+
+            else:
+
+                st.markdown(
+                    f"**[S{index}] {title}**"
+                )
+
+                st.caption(
+                    f"URL: {url or 'Unavailable'}"
+                )
+
+        # ---------------------------------
+        # BUILD COMPLETE DOWNLOAD REPORT
+        # ---------------------------------
+
+        st.divider()
+
+        st.subheader("Download Complete Research Report")
+
+        complete_report = build_download_report(
+            report=report,
+            result=result,
+            coverage_percentage=coverage_percentage,
+            execution_display=execution_display,
+        )
+
+        # Convert complete report to UTF-8 bytes
+        report_bytes = complete_report.encode("utf-8")
+
+        st.caption(
+            f"Report size: {len(complete_report):,} characters | "
+            f"{len(report_bytes):,} bytes"
+        )
+
+        # Download complete report
+        st.download_button(
+            label="Download Complete Research Report",
+            data=report_bytes,
+            file_name="complete_research_report.md",
+            mime="text/markdown",
+            key="download_complete_research_report",
+            on_click="ignore",
+        )
+
+        # ---------------------------------
+        # DEBUG INFORMATION
+        # ---------------------------------
+
+        with st.expander("Report Debug Information"):
+
+            st.write(
+                f"Original report characters: {len(report):,}"
+            )
+
+            st.write(
+                f"Complete report characters: "
+                f"{len(complete_report):,}"
+            )
+
+            st.write(
+                f"Download bytes: {len(report_bytes):,}"
+            )
+
+            st.text_area(
+                "Last 500 characters of complete report",
+                value=complete_report[-500:],
+                height=150,
+                disabled=True,
+            )
+
+        # ---------------------------------
+        # TERMINAL LOGGING
+        # ---------------------------------
+
+        print(
+            f"[App] Original report characters: {len(report)}",
+            flush=True
+        )
+
+        print(
+            f"[App] Complete report characters: "
+            f"{len(complete_report)}",
+            flush=True
+        )
+
+        print(
+            f"[App] Download bytes: {len(report_bytes)}",
+            flush=True
+        )
+
+        print(
+            f"[App] Execution time: {execution_display}",
+            flush=True
+        )
