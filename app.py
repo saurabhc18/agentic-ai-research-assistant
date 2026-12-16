@@ -62,8 +62,96 @@ def format_step_line(event: dict) -> str:
 
 st.set_page_config(
     page_title="Agentic Research Assistant",
-    page_icon="🔎",
     layout="wide",
+)
+
+st.markdown(
+    """
+    <style>
+    @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap');
+
+    html, body, [class*="css"], .stApp {
+        font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    }
+
+    code, pre, [data-testid="stCode"] {
+        font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+
+    .block-container {
+        padding-top: 2.25rem;
+        padding-bottom: 3rem;
+        max-width: 1120px;
+    }
+
+    h1, h2, h3 {
+        font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+        color: var(--text-color);
+        letter-spacing: -0.025em;
+    }
+
+    h1 {
+        font-weight: 700;
+        font-size: 2.1rem;
+        margin-bottom: 0.3rem;
+    }
+
+    h2 {
+        font-weight: 600;
+        font-size: 1.35rem;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.25);
+        padding-bottom: 0.4rem;
+    }
+
+    .app-subtitle {
+        color: var(--text-color);
+        opacity: 0.78;
+        font-size: 1.02rem;
+        margin-bottom: 1.5rem;
+        line-height: 1.6;
+    }
+
+    section[data-testid="stSidebar"] {
+        border-right: 1px solid rgba(148, 163, 184, 0.2);
+    }
+
+    div[data-testid="stMetric"] {
+        background-color: var(--secondary-background-color);
+        border: 1px solid rgba(148, 163, 184, 0.25);
+        border-left: 3px solid #2563EB;
+        border-radius: 8px;
+        padding: 0.9rem 1rem;
+    }
+
+    div[data-testid="stMetricLabel"] {
+        font-size: 0.78rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        opacity: 0.75;
+    }
+
+    div[data-testid="stMetricValue"] {
+        font-weight: 700;
+    }
+
+    .stButton > button[kind="primary"] {
+        background-color: #2563EB;
+        border-color: #2563EB;
+        color: #FFFFFF;
+        font-weight: 600;
+        border-radius: 8px;
+        padding: 0.5rem 1.25rem;
+    }
+
+    .stButton > button[kind="primary"]:hover {
+        background-color: #1D4ED8;
+        border-color: #1D4ED8;
+        color: #FFFFFF;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
 )
 
 
@@ -92,7 +180,7 @@ if default_provider not in provider_keys:
 
 with st.sidebar:
 
-    st.header("⚙️ Model & Provider")
+    st.header("Model & Provider")
 
     selected_provider = st.selectbox(
         "LLM Backend",
@@ -199,11 +287,14 @@ with st.sidebar:
 # APPLICATION HEADER
 # ---------------------------------
 
-st.title("🔎 Agentic AI Research Assistant")
+st.title("Agentic AI Research Assistant")
 
-st.write(
-    "Research a topic using multiple AI agents "
-    "that plan, search, analyze, write, and review."
+st.markdown(
+    '<p class="app-subtitle">'
+    "Autonomous multi-agent research workflow for planning, web and academic retrieval, "
+    "synthesis, citation verification, and structured reporting."
+    "</p>",
+    unsafe_allow_html=True,
 )
 
 
@@ -365,7 +456,7 @@ if result is not None:
 
         st.divider()
 
-        st.header("📊 Research Evaluation Dashboard")
+        st.header("Research Evaluation Dashboard")
 
         st.caption(
             "Performance and quality metrics for this research run."
@@ -421,7 +512,8 @@ if result is not None:
         st.subheader("Research Report")
 
         display_report = with_verified_sources(report, sources)
-        st.markdown(display_report)
+        with st.container(border=True):
+            st.markdown(display_report)
 
         # ---------------------------------
         # REVIEW RESULTS
